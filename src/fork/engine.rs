@@ -321,7 +321,7 @@ mod tests {
             let (exp, frac) = ((h >> 10 & 31) as i32, (h & 1023) as f32);
             if exp == 0 { frac * 2f32.powi(-24) } else { (1.0 + frac / 1024.0) * 2f32.powi(exp - 15) }
         };
-        b.chunks_exact(34).flat_map(|c| c[2..].iter().map(move |&v| v as i8 as f32 * half(u16::from_le_bytes([c[0], c[1]])))).collect()
+        b.as_chunks::<34>().0.iter().flat_map(|c| c[2..].iter().map(move |&v| v as i8 as f32 * half(u16::from_le_bytes([c[0], c[1]])))).collect()
     }
 
     /// Norm of `direction` · `weights`, what the matrix can write along the direction.
@@ -352,7 +352,7 @@ mod tests {
         let size = OUT * IN / 32 * 34;
         let padded = size.next_multiple_of(32);
         let data = &out[out.len() - OUT * 4 - 2 * padded..];
-        let kept: Vec<f32> = data[..OUT * 4].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        let kept: Vec<f32> = data[..OUT * 4].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
         assert_eq!(kept, norm);
         for (i, before) in [&attn, &down].into_iter().enumerate() {
             let after = from_q8(&data[OUT * 4 + i * padded..][..size]);
