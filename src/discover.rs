@@ -376,6 +376,12 @@ fn html_text(s: &str) -> String {
 
 // ------------------------------------------------------------------- details
 
+/// Where the registry serves a layer of `tag`.
+pub fn blob_url(tag: &str, sha256: &str) -> String {
+    let name = tag.split_once(':').map_or(tag, |(name, _)| name);
+    format!("{REGISTRY}/{}/blobs/sha256:{sha256}", repo_of(name))
+}
+
 /// Size, context length and vision support of `name[:tag]`, from the registry.
 pub fn details(http: &Client, tag: &str) -> Result<Details, String> {
     let (name, version) = tag.split_once(':').unwrap_or((tag, "latest"));

@@ -104,6 +104,7 @@ pub(crate) struct App {
     pub(crate) chat: Chat,
     pub(crate) history: History,
     pub(crate) catalog: Catalog,
+    pub(crate) forks: Forks,
     pub(crate) view: View,
 }
 
@@ -247,6 +248,29 @@ impl Catalog {
     }
 }
 
+/// The fork window and the fork being made.
+pub(crate) struct Forks {
+    /// Model the window is about, `None` when it is closed.
+    pub(crate) model: Option<String>,
+    pub(crate) name: String,
+    pub(crate) strength: f32,
+    pub(crate) job: Option<ForkJob>,
+    /// How the last fork ended, shown until the next one.
+    pub(crate) outcome: Option<Result<crate::fork::Report, String>>,
+    /// Bytes of weights kept on disk for later forks.
+    pub(crate) kept: u64,
+}
+
+pub(crate) struct ForkJob {
+    pub(crate) request: crate::fork::Request,
+    pub(crate) step: crate::fork::Step,
+    /// Progress of the step (`total` is 0 when unknown).
+    pub(crate) done: u64,
+    pub(crate) total: u64,
+    pub(crate) cancel: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
+
 /// Open windows, notices and keyboard focus requests.
 pub(crate) struct View {
     pub(crate) show_history: bool,
@@ -357,6 +381,14 @@ impl App {
                 queue: VecDeque::new(),
                 in_flight: 0,
                 cache: details_cache,
+            },
+            forks: Forks {
+                model: None,
+                name: String::new(),
+                strength: *crate::fork::STRENGTH.start(),
+                job: None,
+                outcome: None,
+                kept: 0,
             },
             view: View {
                 show_history: false,
@@ -486,6 +518,27 @@ impl App {
                         crate::discover::save_details_cache(&self.catalog.cache); // batch done
                     }
                 }
+                Event::ForkProgress { step, done, total } => {
+                    if let Some(job) = &mut self.forks.job {
+                        (job.step, job.done, job.total) = (step, done, total);
+                    }
+                }
+                Event::ForkDone(result) => {
+                    self.forks.job = None;
+                    self.forks.kept = crate::fork::kept_bytes();
+                    self.forks.outcome = match result {
+                        Err(e) if e == crate::fork::CANCELLED => None,
+                        result => Some(result),
+                    };
+                    if self.forks.model.is_none() {
+                        match &self.forks.outcome {
+                            Some(Ok(r)) => self.view.notify(&format!("{} is ready", r.name)),
+                            Some(Err(e)) => self.view.notify(&format!("The fork failed: {e}")),
+                            None => {}
+                        }
+                    }
+                    self.refresh_system(); // disk space changed
+                }
                 Event::Notice(msg) => self.view.notify(&msg),
                 Event::Thumbnail { key, image } => {
                     let thumb = match image {
@@ -523,6 +576,27 @@ impl App {
             PullState { status: "starting".into(), completed: 0, total: 0, cancel: cancel.clone(), rate: 0.0, sample: None },
         );
         self.backend.pull(&tag, cancel);
+    }
+
+    /// Opens the fork window for `model` (or for the fork being made).
+    pub(crate) fn open_fork(&mut self, model: &str) {
+        let model = self.forks.job.as_ref().map_or(model, |j| &j.request.model).to_string();
+        if self.forks.job.is_none() {
+            self.forks.name = crate::fork::default_name(&model);
+            self.forks.outcome = None;
+        }
+        self.forks.kept = crate::fork::kept_bytes();
+        self.forks.model = Some(model);
+    }
+
+    pub(crate) fn start_fork(&mut self, request: crate::fork::Request) {
+        if self.forks.job.is_some() {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let thread = self.backend.fork(request.clone(), cancel.clone());
+        self.forks.outcome = None;
+        self.forks.job = Some(ForkJob { request, step: crate::fork::Step::Preparing, done: 0, total: 0, cancel, thread });
     }
 
     pub(crate) fn send(&mut self) {
@@ -724,9 +798,15 @@ impl eframe::App for App {
         self.models_window(&ctx);
         self.system_window(&ctx);
         self.uncensored_window(&ctx);
+        self.fork_window(&ctx);
     }
 
     fn on_exit(&mut self) {
+        // let a running fork stop by itself: it deletes its unfinished files
+        if let Some(job) = self.forks.job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+            let _ = job.thread.join();
+        }
         self.history.writer.close(); // finish pending history writes
         self.backend.shutdown(); // clean stop of an `ollama serve` we started
     }

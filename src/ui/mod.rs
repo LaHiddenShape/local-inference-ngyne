@@ -2,6 +2,7 @@
 
 mod browser;
 mod chat;
+mod fork;
 mod history;
 mod models;
 pub(crate) mod system;

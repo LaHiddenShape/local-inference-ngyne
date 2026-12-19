@@ -3,6 +3,7 @@ mod attach;
 mod background;
 mod backend;
 mod discover;
+mod fork;
 mod store;
 mod system;
 mod ui;
