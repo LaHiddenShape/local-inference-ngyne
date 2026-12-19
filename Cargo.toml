@@ -14,7 +14,12 @@ reqwest = { version = "0.13", default-features = false, features = ["blocking", 
 rfd = "0.18"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+sha2 = "0.11"
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "time"] }
+
+[build-dependencies]
+cc = "1"
+cmake = "0.1"
 
 # Smaller, slightly faster binary to install or distribute: `cargo build --profile dist`.
 # Slow to build (link-time optimization), so `cargo run --release` stays the quick option.

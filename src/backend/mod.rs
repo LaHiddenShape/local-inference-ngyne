@@ -107,6 +107,9 @@ pub enum Event {
     Notice(String),
     /// Result of a periodic health check: the runtime version, or the error.
     Health(Result<String, String>),
+    /// Progress of the fork being made (`total` is 0 when unknown), and its end.
+    ForkProgress { step: crate::fork::Step, done: u64, total: u64 },
+    ForkDone(Result<crate::fork::Report, String>),
     /// Preview of an image attachment, decoded in the background (`None` if it could not be).
     Thumbnail { key: u64, image: Option<egui::ColorImage> },
 }
@@ -154,6 +157,9 @@ pub trait Backend: Send + Sync {
     fn chat(&self, model: &str, history: Vec<ChatMessage>, num_ctx: u64, think: bool, cancel: Arc<AtomicBool>);
     /// Fetches model metadata (context length).
     fn model_info(&self, model: &str);
+    /// Makes a fork of an installed model, reported with [`Event::ForkProgress`]
+    /// and [`Event::ForkDone`].
+    fn fork(&self, request: crate::fork::Request, cancel: Arc<AtomicBool>) -> std::thread::JoinHandle<()>;
 }
 
 #[cfg(test)]

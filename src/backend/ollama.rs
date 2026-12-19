@@ -5,14 +5,14 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use reqwest::blocking::Client;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{Backend, ChatMessage, Event, InstalledModel, Role, RuntimeStatus, Sink, Usage};
 
@@ -106,7 +106,7 @@ impl Ollama {
         thread::spawn(move || f(me));
     }
 
-    fn list_models(&self) -> Result<Vec<InstalledModel>, String> {
+    pub(crate) fn list_models(&self) -> Result<Vec<InstalledModel>, String> {
         #[derive(Deserialize)]
         struct Tags {
             models: Vec<Tag>,
@@ -142,11 +142,7 @@ impl Ollama {
     ) -> Result<(), String> {
         runtime().block_on(async {
             let request = self.stream_http.post(self.url(path)).json(&body).send();
-            let mut cancelled = std::pin::pin!(async {
-                while !cancel.load(Ordering::Relaxed) {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            });
+            let mut cancelled = std::pin::pin!(cancelled(cancel));
             let mut resp = tokio::select! {
                 r = request => r.map_err(|e| e.to_string())?,
                 _ = &mut cancelled => return Ok(()),
@@ -182,6 +178,125 @@ impl Ollama {
                 }
             }
         })
+    }
+
+    /// Where the weights of an installed model are, and its settings.
+    pub(crate) fn source(&self, model: &str) -> Result<ModelSource, String> {
+        let info: Value = self
+            .http
+            .post(self.url("/api/show"))
+            .json(&json!({ "model": model }))
+            .send()
+            .and_then(|r| r.error_for_status())
+            .and_then(|r| r.json())
+            .map_err(|e| e.to_string())?;
+        let path = info["modelfile"].as_str().and_then(weights_path).ok_or("Ollama did not say where the weights are")?;
+        let digest = path.rsplit_once("sha256-").map(|(_, d)| d.to_string()).ok_or("unexpected weights file name")?;
+        let mut settings = json!({});
+        for key in ["template", "system", "license"] {
+            if let Some(v) = info[key].as_str().filter(|v| !v.is_empty()) {
+                settings[key] = json!(v);
+            }
+        }
+        if let Some(p) = info["parameters"].as_str() {
+            settings["parameters"] = parse_parameters(p);
+        }
+        Ok(ModelSource { path: path.into(), digest, settings })
+    }
+
+    /// Downloads a layer of `model` from the registry, handing over each chunk
+    /// with the bytes done and the total.
+    pub(crate) fn fetch_blob(
+        &self,
+        model: &str,
+        sha256: &str,
+        cancel: &AtomicBool,
+        mut on_chunk: impl FnMut(&[u8], u64, u64) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let transfer = async {
+            let request = self.stream_http.get(crate::discover::blob_url(model, sha256)).send().await;
+            let mut resp = request.and_then(|r| r.error_for_status()).map_err(|e| format!("registry: {e}"))?;
+            let total = resp.content_length().unwrap_or(0);
+            let mut done = 0;
+            loop {
+                let chunk = tokio::time::timeout(STALLED, resp.chunk()).await.map_err(|_| "the download stalled")?;
+                let Some(chunk) = chunk.map_err(|e| e.to_string())? else { return Ok(()) };
+                done += chunk.len() as u64;
+                on_chunk(&chunk, done, total)?;
+            }
+        };
+        runtime().block_on(async {
+            tokio::select! {
+                r = transfer => r,
+                _ = cancelled(cancel) => Ok(()),
+            }
+        })
+    }
+
+    /// Sends a weights file to the server, for [`Self::create`].
+    pub(crate) fn upload_blob(
+        &self,
+        path: &Path,
+        sha256: &str,
+        cancel: &AtomicBool,
+        progress: impl Fn(u64, u64),
+    ) -> Result<(), String> {
+        /// Counts what is read, and fails once told to stop.
+        struct Watched(std::fs::File, Arc<(AtomicU64, AtomicBool)>);
+        impl Read for Watched {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.1.1.load(Ordering::Relaxed) {
+                    return Err(std::io::Error::other(crate::fork::CANCELLED));
+                }
+                let n = self.0.read(buf)?;
+                self.1.0.fetch_add(n as u64, Ordering::Relaxed);
+                Ok(n)
+            }
+        }
+        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let total = file.metadata().map_err(|e| e.to_string())?.len();
+        let shared = Arc::new((AtomicU64::new(0), AtomicBool::new(false)));
+        let body = reqwest::blocking::Body::sized(Watched(file, shared.clone()), total);
+        let request = self.http.post(self.url(&format!("/api/blobs/sha256:{sha256}"))).body(body);
+        let sending = thread::spawn(move || {
+            let resp = request.send().map_err(|e| e.to_string())?;
+            let code = resp.status();
+            if code.is_success() {
+                return Ok(());
+            }
+            Err(api_error(&resp.text().unwrap_or_default()).unwrap_or_else(|| format!("HTTP {code}")))
+        });
+        while !sending.is_finished() {
+            shared.1.store(cancel.load(Ordering::Relaxed), Ordering::Relaxed);
+            progress(shared.0.load(Ordering::Relaxed), total);
+            thread::sleep(Duration::from_millis(50));
+        }
+        let sent = sending.join().unwrap_or_else(|_| Err("the upload failed".into()));
+        if cancel.load(Ordering::Relaxed) { Err(crate::fork::CANCELLED.into()) } else { sent }
+    }
+
+    /// Adds a model made of an uploaded weights file and the settings of `source`.
+    pub(crate) fn create(&self, name: &str, sha256: &str, source: &ModelSource, cancel: &AtomicBool) -> Result<(), String> {
+        let mut body = source.settings.clone();
+        body["model"] = json!(name);
+        body["files"] = json!({ "model.gguf": format!("sha256:{sha256}") });
+        self.stream("/api/create", body, cancel, |_| Ok(true))
+    }
+
+    /// The start of the reply to one prompt, always the same for the same model.
+    pub(crate) fn answer(&self, model: &str, prompt: &str, max_tokens: u32) -> Result<String, String> {
+        let body = json!({
+            "model": model,
+            "messages": [{ "role": "user", "content": prompt }],
+            "stream": false,
+            "options": { "temperature": 0, "seed": 1, "num_predict": max_tokens, "num_ctx": 2048 },
+        });
+        let request = self.http.post(self.url("/api/chat")).json(&body).timeout(STALLED);
+        let reply: Value = request.send().and_then(|r| r.json()).map_err(|e| e.to_string())?;
+        match reply["message"]["content"].as_str() {
+            Some(text) => Ok(text.to_string()),
+            None => Err(reply["error"].as_str().unwrap_or("unexpected reply from Ollama").to_string()),
+        }
     }
 
     /// Polls until the server answers (Online) or fails (Offline), 20 s at most.
@@ -235,6 +350,46 @@ impl Ollama {
                 return;
             }
         }
+    }
+}
+
+/// Weights and settings of an installed model.
+pub(crate) struct ModelSource {
+    /// The weights in Ollama's own storage, often readable by its user only.
+    pub(crate) path: PathBuf,
+    /// Their SHA-256, in hexadecimal.
+    pub(crate) digest: String,
+    /// Template, parameters, system prompt and license, as `/api/create` takes them.
+    settings: Value,
+}
+
+/// A transfer or a short reply that takes longer than this is given up.
+const STALLED: Duration = Duration::from_secs(120);
+
+/// Path in the first `FROM` line of a Modelfile.
+fn weights_path(modelfile: &str) -> Option<&str> {
+    modelfile.lines().find_map(|l| l.strip_prefix("FROM ")).map(str::trim).filter(|p| p.starts_with('/'))
+}
+
+/// Parameters as listed by `/api/show` (one `name value` per line, text in
+/// quotes) to the JSON object `/api/create` takes. Only `stop` can be repeated.
+fn parse_parameters(text: &str) -> Value {
+    let mut out = json!({});
+    for (key, value) in text.lines().filter_map(|l| l.trim().split_once(char::is_whitespace)) {
+        let value = value.trim();
+        let value = serde_json::from_str(value).unwrap_or_else(|_| json!(value.trim_matches('"')));
+        match &mut out[key] {
+            Value::Array(all) => all.push(value),
+            slot => *slot = if key == "stop" { json!([value]) } else { value },
+        }
+    }
+    out
+}
+
+/// Waits until `cancel` is set.
+async fn cancelled(cancel: &AtomicBool) {
+    while !cancel.load(Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -498,6 +653,16 @@ impl Backend for Ollama {
             me.sink.send(Event::ModelInfo { model, context_length, vision, thinking });
         });
     }
+
+    fn fork(&self, request: crate::fork::Request, cancel: Arc<AtomicBool>) -> thread::JoinHandle<()> {
+        let me = self.clone();
+        thread::spawn(move || {
+            let progress = |step, done, total| me.sink.send(Event::ForkProgress { step, done, total });
+            let result = crate::fork::run(&me, &request, &cancel, progress);
+            me.sink.send(Event::ForkDone(result));
+            me.refresh_models();
+        })
+    }
 }
 
 impl Drop for Ollama {
@@ -573,7 +738,17 @@ mod tests {
 
 #[cfg(test)]
 mod line_tests {
-    use super::take_line;
+    use super::{parse_parameters, take_line, weights_path};
+    use serde_json::json;
+
+    #[test]
+    fn model_settings_are_read_from_show() {
+        let parameters = "stop                           \"<|eot_id|>\"\nstop \"a \\\"b\\\"\"\ntemperature 0.5\nnum_ctx 4096";
+        let expected = json!({ "stop": ["<|eot_id|>", "a \"b\""], "temperature": 0.5, "num_ctx": 4096 });
+        assert_eq!(parse_parameters(parameters), expected);
+        assert_eq!(weights_path("# FROM x\n\nFROM /m/blobs/sha256-ab\nTEMPLATE x"), Some("/m/blobs/sha256-ab"));
+        assert_eq!(weights_path("FROM llama3.2:3b"), None);
+    }
 
     #[test]
     fn ndjson_lines_split_across_chunks() {

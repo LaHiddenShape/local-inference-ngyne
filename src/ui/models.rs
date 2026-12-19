@@ -183,6 +183,7 @@ impl App {
     /// Row of the `i`-th installed model.
     pub(crate) fn installed_row(&mut self, ui: &mut egui::Ui, i: usize) {
         let m = &self.runtime.installed[i];
+        let mut fork = None;
         ui.horizontal(|ui| {
             let active = self.runtime.selected.as_deref() == Some(m.name.as_str());
             ui.label(RichText::new(&m.name).strong());
@@ -221,12 +222,22 @@ impl App {
                 } else if ui.small_button("Use").clicked() {
                     self.runtime.selected = Some(m.name.clone());
                 }
+                let forkable = crate::fork::is_supported(&m.name);
+                fork = ui
+                    .add_enabled(forkable, egui::Button::new("Fork").small())
+                    .on_hover_text("Make a copy that no longer refuses")
+                    .on_disabled_hover_text(format!("Only for {} for now", crate::fork::supported_names()))
+                    .clicked()
+                    .then(|| m.name.clone());
                 let base = m.name.trim_end_matches(":latest");
                 self.view.copy_button(ui, &model_url(base));
             });
         });
         if let Some(e) = self.runtime.errors.get(&m.name) {
             ui.colored_label(theme::DANGER, format!("⚠ {e}"));
+        }
+        if let Some(model) = fork {
+            self.open_fork(&model);
         }
     }
 }

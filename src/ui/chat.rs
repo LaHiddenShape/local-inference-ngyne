@@ -78,6 +78,14 @@ impl App {
                         self.view.show_models = true;
                     }
                 }
+                // so does a fork, with its window closed
+                if let Some(job) = &self.forks.job {
+                    let progress = if job.total > 0 { format!("{:.0}%", job.done as f64 * 100.0 / job.total as f64) } else { "…".into() };
+                    let model = job.request.model.clone();
+                    if ui.button(format!("Fork {progress}")).on_hover_text(format!("{model}: {}", job.step.label())).clicked() {
+                        self.open_fork(&model);
+                    }
+                }
                 if !self.chat.messages.is_empty() && !self.chat.streaming() && ui.button("New chat").on_hover_text("Ctrl+N").clicked() {
                     self.new_chat();
                 }

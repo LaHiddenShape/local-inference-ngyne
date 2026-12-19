@@ -105,7 +105,7 @@ fn models_dir() -> PathBuf {
 }
 
 /// (free, total) bytes on the filesystem holding `path` (or its nearest existing parent).
-fn disk_space(path: &Path) -> (u64, u64) {
+pub(crate) fn disk_space(path: &Path) -> (u64, u64) {
     let mut p = path.to_path_buf();
     while !p.exists() {
         if !p.pop() {
